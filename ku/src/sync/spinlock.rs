@@ -180,9 +180,10 @@ impl<T, const PANIC_STRATEGY: PanicStrategy> DebugSpinlock<T, PANIC_STRATEGY> {
         let lock = self.try_lock_impl(1_000_000, callsite);
         if lock.is_none() {
             panic!(
-                "Не удалось захватить спин-блокировку, определённую в {}. Место вызова: {:?}",
+                "deadlock: не удалось захватить спин-блокировку, определённую в {}. Место вызова: {:?}. Владелец: {:?}",
                 self.defined,
                 callsite,
+                self.owner.read()
             );
         }
 
@@ -224,7 +225,10 @@ impl<T, const PANIC_STRATEGY: PanicStrategy> DebugSpinlock<T, PANIC_STRATEGY> {
         let mut try_number = 0;
         while try_number < max_tries {
             let lock = self.locked.compare_exchange(false, true, Ordering::AcqRel, Ordering::Relaxed);
-            if let Ok(old) = lock {
+            if lock.is_ok() {
+                let mut owner_lock = unsafe { self.owner.write() };
+                owner_lock.set(callsite);
+
                 return Some(DebugSpinlockGuard { spinlock: self });
             }
 
@@ -250,7 +254,6 @@ impl<T, const PANIC_STRATEGY: PanicStrategy> DebugSpinlock<T, PANIC_STRATEGY> {
         match PANIC_STRATEGY {
             PanicStrategy::Halt => unsafe { crate::halt() },
             PanicStrategy::KnockDown => {
-                // TODO: your code here.
                 DebugSpinlockGuard { spinlock: self }
             },
         }
@@ -264,7 +267,7 @@ impl<T: fmt::Debug> fmt::Debug for DebugSpinlock<T> {
     ) -> fmt::Result {
         write!(formatter, "Spinlock {{ defined: {}, ", self.defined)?;
 
-        // TODO: your code here.
+        write!(formatter, ", locked: true, owner: {:?}", self.owner.read())?;
 
         write!(formatter, ", stats: {:?} }}", self.stats)
     }

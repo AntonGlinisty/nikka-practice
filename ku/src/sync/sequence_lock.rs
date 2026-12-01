@@ -50,8 +50,24 @@ impl<T: Copy> SequenceLock<T> {
     ///     методами [`SequenceLockGuard::get()`] и [`SequenceLockGuard::set()`] соответственно.
     ///   - Автоматически освобождает блокировку в реализации типажа [`Drop`].
     pub fn write_lock(&self) -> SequenceLockGuard<'_, T> {
-        // TODO: your code here.
-        unimplemented!();
+        loop {
+            let value = self.sequence.load(Ordering::Relaxed);
+
+            if !Self::is_locked(value) {
+                let result = self.sequence.compare_exchange(
+                    value,
+                    value + 1,
+                    Ordering::AcqRel,
+                    Ordering::Relaxed,
+                );
+
+                if result.is_ok() {
+                    return SequenceLockGuard { sequence_lock: self };
+                }
+            }
+
+            core::hint::spin_loop();
+        }
     }
 
     /// Помечает [`SequenceLock`] как записываемый в текущий момент,
@@ -76,22 +92,51 @@ impl<T: Copy> SequenceLock<T> {
     ///
     /// Паникует, если обнаруживается, что вызывающая сторона не обладает эксклюзивностью записи.
     pub unsafe fn write(&self) -> SequenceLockGuard<'_, T> {
-        // TODO: your code here.
-        unimplemented!();
+        let value = self.sequence.load(Ordering::Relaxed);
+        if Self::is_locked(value) {
+            panic!("Lock is already captured")
+        }
+
+        let lock = self.sequence.compare_exchange(
+            value,
+            value + 1,
+            Ordering::AcqRel,
+            Ordering::Relaxed
+        );
+
+        if lock.is_err() {
+            panic!("Lock is already captured")
+        }
+
+        SequenceLockGuard { sequence_lock: self }
+
     }
 
     /// Читает защищаемые [`SequenceLock`] данные.
     /// При этом в активном цикле ожидает освобождения блокировки на запись, если она захвачена.
     pub fn read(&self) -> T {
-        // TODO: your code here.
-        unimplemented!();
+        loop {
+            let value = self.try_read();
+            if let Some(data) = value {
+                return data;
+            }
+        }        
     }
 
     /// Пытается прочитать защищаемые [`SequenceLock`] данные.
     /// Возвращает [`None`], если конкурентно захвачена блокировка на запись.
     fn try_read(&self) -> Option<T> {
-        // TODO: your code here.
-        unimplemented!();
+        let old_value = self.sequence.load(Ordering::Acquire);
+        if !Self::is_locked(old_value) {
+            let data = unsafe { atomic_memcpy::atomic_load(self.data.get(), Ordering::Relaxed) };
+
+            let new_value = self.sequence.fetch_add(0, Ordering::Release);
+            if new_value == old_value {
+                return unsafe { Some(data.assume_init()) };
+            }
+        }
+
+        return None
     }
 
     /// Позволяет читать и писать в защищаемые [`SequenceLock`] данные без блокирования в случае,
@@ -129,8 +174,8 @@ pub struct SequenceLockGuard<'a, T: Copy> {
 impl<T: Copy> SequenceLockGuard<'_, T> {
     /// Читает защищаемые [`SequenceLock`] данные.
     pub fn get(&self) -> T {
-        // TODO: your code here.
-        unimplemented!();
+        let data = unsafe { atomic_memcpy::atomic_load(self.sequence_lock.data.get(), Ordering::Relaxed) };
+        unsafe { data.assume_init() }
     }
 
     /// Записывает защищаемые [`SequenceLock`] данные.
@@ -138,14 +183,14 @@ impl<T: Copy> SequenceLockGuard<'_, T> {
         &mut self,
         value: T,
     ) {
-        // TODO: your code here.
-        unimplemented!();
+        unsafe {
+            atomic_memcpy::atomic_store(self.sequence_lock.data.get(), value, Ordering::Release);
+        }
     }
 }
 
 impl<T: Copy> Drop for SequenceLockGuard<'_, T> {
     fn drop(&mut self) {
-        // TODO: your code here.
-        unimplemented!();
+        self.sequence_lock.sequence.fetch_add(1, Ordering::Release);
     }
 }
