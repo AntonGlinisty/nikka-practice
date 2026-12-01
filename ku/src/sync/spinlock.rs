@@ -1,13 +1,8 @@
 use core::{
-    cell::UnsafeCell,
-    fmt,
-    hint,
-    ops::{
+    cell::UnsafeCell, fmt, hint, intrinsics::caller_location, ops::{
         Deref,
         DerefMut,
-    },
-    panic::Location,
-    sync::atomic::{
+    }, panic::Location, sync::atomic::{
         AtomicBool,
         AtomicUsize,
         Ordering,
@@ -139,8 +134,8 @@ pub use FastSpinlockGuard as SpinlockGuard;
 #[repr(align(128))]
 pub struct DebugSpinlock<T, const PANIC_STRATEGY: PanicStrategy = { PanicStrategy::Halt }> {
     /// Данные, защищаемые спин-блокировкой.
-    // TODO: your code here.
-    data: FastSpinlock<T, PANIC_STRATEGY>, // TODO: remove before flight.
+    data: UnsafeCell<T>,
+
     /// Место кода, в котором определена переменная спин-блокировки.
     /// Используется для отладочной печати.
     defined: &'static Location<'static>,
@@ -160,8 +155,7 @@ impl<T, const PANIC_STRATEGY: PanicStrategy> DebugSpinlock<T, PANIC_STRATEGY> {
     #[track_caller]
     pub const fn new(data: T) -> Self {
         Self {
-            // TODO: your code here.
-            data: FastSpinlock::new(data), // TODO: remove before flight.
+            data: UnsafeCell::new(data),
             defined: Location::caller(),
             locked: AtomicBool::new(false),
             owner: SequenceLock::new(Callsite::zero()),
@@ -182,8 +176,17 @@ impl<T, const PANIC_STRATEGY: PanicStrategy> DebugSpinlock<T, PANIC_STRATEGY> {
             return self.panic_lock();
         }
 
-        // TODO: your code here.
-        DebugSpinlockGuard { spinlock: self.data.lock() } // TODO: remove before flight.
+        let callsite = Callsite::new(Location::caller());
+        let lock = self.try_lock_impl(1_000_000, callsite);
+        if lock.is_none() {
+            panic!(
+                "Не удалось захватить спин-блокировку, определённую в {}. Место вызова: {:?}",
+                self.defined,
+                callsite,
+            );
+        }
+
+        lock.unwrap()
     }
 
     /// Пытается захватить спин-блокировку.
@@ -198,8 +201,7 @@ impl<T, const PANIC_STRATEGY: PanicStrategy> DebugSpinlock<T, PANIC_STRATEGY> {
     ///   - Автоматически освобождает блокировку в реализации типажа [`Drop`].
     #[track_caller]
     pub fn try_lock(&self) -> Option<DebugSpinlockGuard<'_, T, PANIC_STRATEGY>> {
-        // TODO: your code here.
-        Some(DebugSpinlockGuard { spinlock: self.data.try_lock()? }) // TODO: remove before flight.
+        self.try_lock_impl(10, Callsite::new(Location::caller()))
     }
 
     /// Пытается захватить спин-блокировку максимум `max_tries` раз.
@@ -219,8 +221,18 @@ impl<T, const PANIC_STRATEGY: PanicStrategy> DebugSpinlock<T, PANIC_STRATEGY> {
             return Some(self.panic_lock());
         }
 
-        // TODO: your code here.
-        unimplemented!();
+        let mut try_number = 0;
+        while try_number < max_tries {
+            let lock = self.locked.compare_exchange(false, true, Ordering::AcqRel, Ordering::Relaxed);
+            if let Ok(old) = lock {
+                return Some(DebugSpinlockGuard { spinlock: self });
+            }
+
+            core::hint::spin_loop();
+            try_number += 1;
+        }
+
+        None
     }
 
     /// Позволяет читать и писать в защищаемые [`DebugSpinlock`] данные без блокирования в случае,
@@ -239,7 +251,7 @@ impl<T, const PANIC_STRATEGY: PanicStrategy> DebugSpinlock<T, PANIC_STRATEGY> {
             PanicStrategy::Halt => unsafe { crate::halt() },
             PanicStrategy::KnockDown => {
                 // TODO: your code here.
-                DebugSpinlockGuard { spinlock: self.data.lock() } // TODO: remove before flight.
+                DebugSpinlockGuard { spinlock: self }
             },
         }
     }
@@ -294,16 +306,14 @@ unsafe impl<T: Send, const PANIC_STRATEGY: PanicStrategy> Sync
 pub struct DebugSpinlockGuard<'a, T, const PANIC_STRATEGY: PanicStrategy = { PanicStrategy::Halt }>
 {
     /// Захваченный на запись [`DebugSpinlock`].
-    // TODO: your code here.
-    spinlock: FastSpinlockGuard<'a, T, PANIC_STRATEGY>, // TODO: remove before flight.
+    spinlock: &'a DebugSpinlock<T, PANIC_STRATEGY>
 }
 
 impl<T, const PANIC_STRATEGY: PanicStrategy> Deref for DebugSpinlockGuard<'_, T, PANIC_STRATEGY> {
     type Target = T;
 
     fn deref(&self) -> &Self::Target {
-        // TODO: your code here.
-        self.spinlock.deref() // TODO: remove before flight.
+        unsafe { &*self.spinlock.data.get() }
     }
 }
 
@@ -311,14 +321,13 @@ impl<T, const PANIC_STRATEGY: PanicStrategy> DerefMut
     for DebugSpinlockGuard<'_, T, PANIC_STRATEGY>
 {
     fn deref_mut(&mut self) -> &mut Self::Target {
-        // TODO: your code here.
-        self.spinlock.deref_mut() // TODO: remove before flight.
+        unsafe { &mut *self.spinlock.data.get() }
     }
 }
 
 impl<T, const PANIC_STRATEGY: PanicStrategy> Drop for DebugSpinlockGuard<'_, T, PANIC_STRATEGY> {
     fn drop(&mut self) {
-        // TODO: your code here.
+        self.spinlock.locked.store(false, Ordering::Release);
     }
 }
 
