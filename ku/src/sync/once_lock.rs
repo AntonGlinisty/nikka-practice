@@ -72,7 +72,7 @@ impl<T> OnceLock<T> {
         &self,
         value: T,
     ) -> Result<()> {
-        let lock = self.initialized.compare_exchange(0, 1, Ordering::AcqRel, Ordering::Relaxed);
+        let lock = self.initialized.compare_exchange(0, 1, Ordering::Relaxed, Ordering::Relaxed);
     
         if let Ok(old) = lock {
             let data = unsafe { &mut *self.data.get() };
