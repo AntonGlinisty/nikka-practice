@@ -30,8 +30,7 @@ pub struct OnceLock<T> {
 
     /// Признак инициализированности данных.
     /// [`Mutex`] должен оборачивать защищаемые данные. Тут это не так только потому что настоящее решение не содержит [`Mutex`], а манипуляции с [`OnceLock::data`] хотелось оставить в открытой части кода для упрощения задачи. // TODO: remove before flight.
-    // TODO: your code here.
-    initialized: spin::Mutex<bool>, // TODO: remove before flight.
+    initialized: AtomicU8,
 }
 
 impl<T> OnceLock<T> {
@@ -39,8 +38,7 @@ impl<T> OnceLock<T> {
     pub const fn new() -> Self {
         Self {
             data: UnsafeCell::new(MaybeUninit::zeroed()),
-            // TODO: your code here.
-            initialized: spin::Mutex::new(false), // TODO: remove before flight.
+            initialized: AtomicU8::new(0),
         }
     }
 
@@ -74,27 +72,23 @@ impl<T> OnceLock<T> {
         &self,
         value: T,
     ) -> Result<()> {
-        // TODO: your code here.
-        let mut lock = self.initialized.lock(); // TODO: remove before flight.
-        let initialize = !*lock; // TODO: remove before flight.
-
-        if initialize {
+        let lock = self.initialized.compare_exchange(0, 1, Ordering::AcqRel, Ordering::Relaxed);
+    
+        if let Ok(old) = lock {
             let data = unsafe { &mut *self.data.get() };
             data.write(value);
 
-            // TODO: your code here.
-            *lock = true; // TODO: remove before flight.
+            self.initialized.fetch_add(1, Ordering::Release);
 
-            Ok(())
+            return Ok(())
         } else {
-            Err(InvalidArgument)
+            return Err(InvalidArgument)
         }
     }
 
     /// Возвращает `true`, если значение уже инициализировано.
     pub fn is_initialized(&self) -> bool {
-        // TODO: your code here.
-        *self.initialized.lock() // TODO: remove before flight.
+        self.initialized.load(Ordering::Acquire) == 2
     }
 
     // TODO: your code here.
@@ -121,5 +115,5 @@ unsafe impl<T: Send> Send for OnceLock<T> {
 }
 
 /// См. [The Rustonomicon, "Send and Sync"](https://doc.rust-lang.org/nomicon/send-and-sync.html).
-unsafe impl<T: Send> Sync for OnceLock<T> {
+unsafe impl<T: Send + Sync> Sync for OnceLock<T> {
 }
