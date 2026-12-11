@@ -1,12 +1,7 @@
 #![allow(rustdoc::private_intra_doc_links)]
 
 use core::{
-    cmp,
-    marker::PhantomData,
-    mem,
-    result,
-    slice,
-    sync::atomic::{
+    alloc::Layout, cmp, marker::PhantomData, mem, result, slice, sync::atomic::{
         AtomicU8,
         Ordering,
     },
@@ -27,6 +22,7 @@ use crate::{
     memory::{
         Block,
         Page,
+        USER_RW,
         Virt,
         size,
     },
@@ -45,8 +41,52 @@ pub fn make<T: BigAllocator>(
     frame_count: usize,
     allocator: &mut T,
 ) -> error::Result<(ReadBuffer, WriteBuffer)> {
-    // TODO: your code here.
-    Ok((ReadBuffer::default(), WriteBuffer::default())) // TODO: remove before flight.
+    let pages = allocator.reserve(Layout::from_size_align(Page::SIZE * frame_count * 2, Page::SIZE)?)?;
+
+    let left_block = match Block::<Page>::from_index(
+        pages.start(),
+        pages.start() + frame_count,
+    ) {
+        Ok(block) => block,
+        Err(err) => {
+            unsafe { allocator.unreserve(pages)? };
+            return Err(err);
+        }
+    };
+
+    let right_block = match Block::<Page>::from_index(
+        pages.start() + frame_count,
+        pages.end(),
+    ) {
+        Ok(block) => block,
+        Err(err) => {
+            unsafe { allocator.unreserve(pages)? };
+            return Err(err);
+        }
+    };
+
+    unsafe {
+        if let Err(err) = allocator.map(left_block, USER_RW) {
+            allocator.unreserve(pages)?;
+            return Err(err)
+        }
+
+        if let Err(err) = allocator.copy_mapping(left_block, right_block, None) {
+            match allocator.unmap(pages) {
+                Ok(()) | Err(error::Error::NoPage) => {}
+                Err(cleanup_err) => return Err(cleanup_err),
+            }
+            allocator.unreserve(pages)?;
+            return Err(err)
+        }
+    }
+
+    let read_buffer = ReadBuffer::new(pages);
+    let mut write_buffer = WriteBuffer::new(pages);
+
+    write_buffer.write_header(0, Header::Clear);
+
+    Ok((read_buffer, write_buffer))
 }
 
 /// [Непрерывный циклический буфер](https://fgiesen.wordpress.com/2012/07/21/the-magic-ring-buffer/).
@@ -133,8 +173,9 @@ impl<T: Tag> RingBuffer<T> {
     /// Если же буфер закроет читающая сторона, то все данные, которые в него были записаны или
     /// писались в этот момент конкурентно, будут потеряны.
     pub fn close(&mut self) {
-        // TODO: your code here.
-        unimplemented!();
+        let position = self.header_position();
+        self.write_header(position, Header::Closed);
+        self.closed = true;
     }
 
     /// Максимальный размер полезной нагрузки в одной записи [`RingBuffer`].
@@ -150,8 +191,25 @@ impl<T: Tag> RingBuffer<T> {
         &mut self,
         position: usize,
     ) -> Header {
-        // TODO: your code here.
-        unimplemented!();
+        let header = self.state(position);
+        match header.load(Ordering::Acquire) {
+            Header::CLEAR => return Header::Clear,
+            Header::WRITTEN => {
+                let data_size = self.read_size(position);
+                if data_size > self.max_capacity() {
+                    return Header::Closed
+                }
+                return Header::Written { size: data_size }
+            },
+            Header::READ => {
+                let data_size = self.read_size(position);
+                if data_size > self.max_capacity() {
+                    return Header::Closed
+                }
+                return Header::Read { size: data_size }
+            },
+            _ => Header::Closed,
+        }
     }
 
     /// Записывает заголовок записи, находящейся на позиции `position`.
@@ -160,8 +218,43 @@ impl<T: Tag> RingBuffer<T> {
         position: usize,
         header: Header,
     ) {
-        // TODO: your code here.
-        unimplemented!();
+        match header {
+            Header::Clear => {
+                let old_header = self.state(position);
+                old_header.store(Header::CLEAR, Ordering::Release);
+            }
+            Header::Written { size } => {
+                self.write_size(position, size);
+
+                let old_header = self.state(position);
+                old_header.compare_exchange(
+                    Header::CLEAR,
+                    Header::WRITTEN,
+                    Ordering::AcqRel,
+                    Ordering::Relaxed
+                ).ok();
+            },
+            Header::Read { size } => {
+                self.write_size(position, size);
+
+                let old_header = self.state(position);
+                let old_value = old_header.load(Ordering::Acquire);
+                if old_value == Header::CLOSED {
+                    return;
+                }
+
+                old_header.compare_exchange(
+                    old_value,
+                    Header::READ,
+                    Ordering::AcqRel,
+                    Ordering::Relaxed
+                ).ok();
+            },
+            _ => {
+                let old_header = self.state(position);
+                old_header.store(Header::CLOSED, Ordering::Release);
+            }
+        }
     }
 
     /// Читает размер из заголовка записи, находящейся на позиции `position`.
@@ -356,8 +449,41 @@ impl WriteBuffer {
     /// Если замечает нарушение инвариантов буфера,
     /// считает что противоположная сторона испортила буфер и расценивает его как закрытый.
     fn advance_head(&mut self) -> Option<usize> {
-        // TODO: your code here.
-        None // TODO: remove before flight.
+        if self.closed {
+            return None
+        }
+
+        loop {
+            let state = self.state(self.head);
+            match state.load(Ordering::Acquire) {
+                Header::CLEAR => {
+                    if self.head != self.tail {
+                        return None
+                    }
+                    return Some(self.head)
+                },
+                Header::WRITTEN => {
+                    if self.head == self.tail {
+                        return None
+                    }
+                    return Some(self.head)
+                },
+                Header::READ => {
+                    let size = self.read_size(self.head);
+                    if size > self.max_capacity() {
+                        return None
+                    }
+
+                    let increment = self.header_size + size;
+                    if  self.tail - self.head < increment {
+                        return None
+                    }
+
+                    self.head += increment;
+                },
+                _ => return None,
+            }
+        }
     }
 }
 
@@ -445,16 +571,43 @@ impl RingBufferTx<'_, ReadTag> {
     ///   - Либо гарантировать, что другая сторона не запускается конкурентно.
     ///   - Либо прежде всего скопировать срез, и дальше пользоваться только копией.
     pub unsafe fn read(&mut self) -> Option<&[u8]> {
-        // TODO: your code here.
-        unimplemented!();
+        let header = self.ring_buffer.read_header(self.head);
+        match header {
+            Header::Written { size } => {
+                let data = unsafe {
+                    slice::from_raw_parts(
+                        self.ring_buffer.get::<u8>(self.head + self.ring_buffer.header_size),
+                        size,
+                    )
+                };
+
+                self.head += self.ring_buffer.header_size + size;
+                self.tail = self.head;
+                self.bytes += size;
+
+                Some(data)
+            },
+            _ => return None
+        }
     }
 
     /// Фиксирует читающую транзакцию, записывая обновлённое значение [`RingBuffer::head`] и
     /// статистику [`RingBuffer::stats`] в поля [`RingBuffer`].
-    #[allow(unused_mut)] // TODO: remove before flight.
     pub fn commit(mut self) {
-        // TODO: your code here.
-        unimplemented!();
+        let start = self.ring_buffer.head;
+        if start == self.head {
+            return
+        }
+
+        self.ring_buffer.write_header(start, Header::Read { size: self.head - start - self.ring_buffer.header_size });
+
+        self.ring_buffer.stats.committed += self.bytes;
+        self.ring_buffer.stats.commits += 1;
+
+        self.bytes = 0;
+
+        self.ring_buffer.head = self.head;
+        self.ring_buffer.tail = self.tail;
     }
 }
 
@@ -467,16 +620,49 @@ impl RingBufferTx<'_, WriteTag> {
         &mut self,
         data: &[u8],
     ) -> Result<()> {
-        // TODO: your code here.
-        unimplemented!();
+        let size = data.len();
+        if size == 0 {
+            return Ok(())
+        }
+
+        let occupied = self.ring_buffer.tail - self.head;
+        let capacity = self.ring_buffer.max_capacity().saturating_sub(occupied);
+        if size > capacity - self.bytes {
+            self.ring_buffer.stats.errors += 1;
+            return Err(Error::Overflow { capacity, len: self.bytes, exceeding_object_len: size })
+        }
+
+        let dst = unsafe {
+            slice::from_raw_parts_mut(
+                self.ring_buffer.get::<u8>(self.ring_buffer.tail + self.ring_buffer.header_size + self.bytes),
+                size,
+            )
+        };
+
+        dst.copy_from_slice(data);
+
+        self.bytes += size;
+        self.tail = self.ring_buffer.tail + self.ring_buffer.header_size + self.bytes;
+
+        Ok(())
     }
 
     /// Фиксирует пишущую транзакцию, обновляя значение [`RingBuffer::tail`] и
     /// статистику [`RingBuffer::stats`] в полях [`RingBuffer`].
-    #[allow(unused_mut)] // TODO: remove before flight.
     pub fn commit(mut self) {
-        // TODO: your code here.
-        unimplemented!();
+        if self.bytes == 0 {
+            return
+        }
+
+        self.ring_buffer.write_header(self.tail, Header::Clear);
+        self.ring_buffer.write_header(self.ring_buffer.tail, Header::Written { size: self.bytes });
+
+        self.ring_buffer.stats.committed += self.bytes;
+        self.ring_buffer.stats.commits += 1;
+
+        self.bytes = 0;
+
+        self.ring_buffer.tail = self.tail;
     }
 
     /// Ёмкость, оставшаяся в буфере транзакции на текущий момент.
@@ -502,8 +688,10 @@ impl<T: Tag> Drop for RingBufferTx<'_, T> {
     /// Обновляет статистики [`RingBuffer::stats`],
     /// если в транзакции был прочитан или записан хотя бы один байт.
     fn drop(&mut self) {
-        // TODO: your code here.
-        unimplemented!();
+        if self.bytes != 0 {
+            self.ring_buffer.stats.dropped += self.bytes;
+            self.ring_buffer.stats.drops += 1;
+        }
     }
 }
 
