@@ -332,7 +332,29 @@ extern "C" fn switch_from_real_mode_to_long_mode() -> ! {
             // Используйте только инструкции ассемблера,
             // макрокоманды вроде .code16 и .code64 не добавляйте и не двигайте.
 
-            // TODO: your code here.
+            xor ax, ax
+            mov ss, ax
+            mov sp, {boot_stack}
+
+            pop eax
+            xor edx, edx
+            mov ecx, {efer_msr}
+            wrmsr
+
+            pop eax
+            mov cr4, eax
+
+            pop eax
+            mov cr3, eax
+
+            pop eax
+            mov cr0, eax
+
+            mov bx, sp
+            lgdt ss:[bx]
+
+            add sp, 8
+            retf
 
         .code64
 
@@ -348,7 +370,15 @@ extern "C" fn switch_from_real_mode_to_long_mode() -> ! {
             // Используйте только инструкции ассемблера,
             // макрокоманды вроде .code16 и .code64 не добавляйте и не двигайте.
 
-            // TODO: your code here.
+            mov ax, word ptr [rsp - 6]
+            mov ds, ax
+            mov es, ax
+            mov ss, ax
+
+            add rsp, 4
+            pop rdi
+
+            pop rsp
 
             // Здесь нужно перейти на `ap_kernel_main()` по абсолютному адресу.
             // Так как этот код будет перемещён в другие адреса памяти, а `ap_kernel_main()` нет,
@@ -366,7 +396,8 @@ extern "C" fn switch_from_real_mode_to_long_mode() -> ! {
         switch_mode_end:
         ",
 
-        // TODO: your code here.
+        boot_stack = const BOOT_STACK,
+        efer_msr = const IA32_EFER,
         ap_kernel_main = sym ap_kernel_main,
     );
 }
