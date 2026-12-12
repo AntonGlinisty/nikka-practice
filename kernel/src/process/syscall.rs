@@ -1,6 +1,6 @@
 use alloc::vec::Vec;
 use core::{
-    arch::{
+    alloc::Layout, arch::{
         asm,
         naked_asm,
     },
@@ -45,7 +45,7 @@ use crate::{
         trace,
         warn,
     }, memory::{
-        self, AddressSpace, BASE_ADDRESS_SPACE, Block, FrameGuard, KERNEL_RW, Page, Translate, USER_R, Virt, mmu::{
+        self, AddressSpace, BASE_ADDRESS_SPACE, Block, FrameGuard, KERNEL_RW, Page, Translate, USER_R, Virt, is_user_block, mmu::{
             PageTableEntry,
             PageTableFlags,
         }, test_scaffolding::check_permission,
@@ -189,9 +189,36 @@ extern "C" fn syscall(
             ); 
             sched_yield(process, context);
         },
+        Syscall::Map => {
+            let pid = Cpu::current_process().unwrap_or_else(
+                |err| sysret(context, Err(err))
+            );
+            let process = Table::get(pid).unwrap_or_else(
+                |err| sysret(context, Err(err))
+            );
+            result = map(process, arg0, arg1, arg2, arg3);
+        },
+        Syscall::Unmap => {
+            let pid = Cpu::current_process().unwrap_or_else(
+                |err| sysret(context, Err(err))
+            );
+            let process = Table::get(pid).unwrap_or_else(
+                |err| sysret(context, Err(err))
+            );
+            result = unmap(process, arg0, arg1, arg2);
+        },
+        Syscall::CopyMapping => {
+            let pid = Cpu::current_process().unwrap_or_else(
+                |err| sysret(context, Err(err))
+            );
+            let process = Table::get(pid).unwrap_or_else(
+                |err| sysret(context, Err(err))
+            );
+            result = copy_mapping(process, arg0, arg1, arg2, arg3, arg4);
+        },
         _ => {
             result = Err(Unimplemented);
-        }
+        },
     }
 
     sysret(context, result)
@@ -355,8 +382,35 @@ fn map(
     dst_size: usize,
     flags: usize,
 ) -> Result<usize> {
-    // TODO: your code here.
-    unimplemented!();
+    let mut locks = lock_set::lock_dst(process, dst_pid)?;
+    let dst = locks.dst_mut();
+    let address_space = dst.address_space();
+
+    let page_flags = match check_page_flags(flags)? {
+        Some(flags) => flags,
+        None => return Err(InvalidArgument)
+    };
+
+    let pages;
+    if dst_address == 0 {
+        check_block(dst_address, dst_size)?;
+        pages = address_space.allocate(
+            Layout::from_size_align(dst_size, Page::SIZE)?,
+            page_flags
+        )?;
+    } else {
+        pages = check_block(dst_address, dst_size)?;
+
+        if !page_flags.contains(PageTableFlags::PRESENT) {
+            address_space.reserve(pages, page_flags)?;
+        }
+    }
+
+    if page_flags.contains(PageTableFlags::PRESENT) {
+        unsafe { address_space.map_block(pages, page_flags)?; }
+    }
+
+    Ok(pages.start_address().into_usize())
 }
 
 /// Выполняет системный вызов
@@ -370,8 +424,20 @@ fn unmap(
     dst_address: usize,
     dst_size: usize,
 ) -> Result<usize> {
-    // TODO: your code here.
-    unimplemented!();
+    let mut lock = lock_dst(process, dst_pid)?;
+    let dst = lock.dst_mut();
+    let address_space = dst.address_space();
+
+    let pages = check_block(dst_address, dst_size)?;
+    if !is_user_block(pages) {
+        return Err(PermissionDenied)
+    }
+
+    unsafe {
+        address_space.unmap_block(pages)?;
+    }
+
+    Ok(0)
 }
 
 /// Выполняет системный вызов
@@ -400,8 +466,38 @@ fn copy_mapping(
     dst_size: usize,
     flags: usize,
 ) -> Result<usize> {
-    // TODO: your code here.
-    unimplemented!();
+    let mut lock = lock_src_dst(process, dst_pid)?;
+
+    let src_pages = check_block(src_address, dst_size)?;
+    let dst_pages = check_block(dst_address, dst_size)?;
+
+    let page_flags = check_page_flags(flags)?;
+
+    if !is_user_block(src_pages) || !is_user_block(dst_pages) {
+        return Err(PermissionDenied)
+    }
+
+    if lock.is_same() && src_pages != dst_pages && !src_pages.is_disjoint(dst_pages) {
+        return Err(InvalidArgument)
+    }
+
+    for (src_page, dst_page) in src_pages.into_iter().zip(dst_pages) {
+        let src = lock.src_mut();
+        let pte = check_frame(src.address_space(), src_page, page_flags.unwrap_or(PageTableFlags::USER))?;
+    
+        let frame = FrameGuard::reference(pte.frame()?);
+        let dst_flags = page_flags.unwrap_or(pte.flags());
+
+        let dst = lock.dst_mut();
+        let dst_address_space = dst.address_space();
+        
+        unsafe {
+            dst_address_space.map_page_to_frame(dst_page, frame, dst_flags)?
+        }
+    }
+
+    Ok(0)
+
 }
 
 /// Проверяет, что заданный блок виртуальных страниц `block` отображён в
@@ -478,8 +574,20 @@ fn check_block(
     address: usize,
     size: usize,
 ) -> Result<Block<Page>> {
-    // TODO: your code here.
-    unimplemented!();
+    if size == 0 {
+        return Err(InvalidArgument)
+    }
+
+    if address % Page::SIZE != 0 || size % Page::SIZE != 0 {
+        return Err(InvalidAlignment)
+    }
+
+    let start = Page::containing(Virt::new(address)?);
+    let end_index = start.index() + size / Page::SIZE;
+
+    let block = Block::<Page>::from_index(start.index(), end_index)?;
+
+    Ok(block)
 }
 
 /// Проверяет, что заданная виртуальная страница `page` отображена в
@@ -499,8 +607,27 @@ fn check_frame(
     page: Page,
     flags: PageTableFlags,
 ) -> Result<PageTableEntry> {
-    // TODO: your code here.
-    unimplemented!();
+    let path = address_space.path(page.address());
+    let pte = path.pte()?;
+    if !pte.is_present() {
+        return Err(Error::NoPage);
+    }
+
+    let pte_flags = pte.flags();
+
+    let normalize = |mut flags: PageTableFlags| {
+        if flags.contains(PageTableFlags::COPY_ON_WRITE) {
+            flags.remove(PageTableFlags::COPY_ON_WRITE);
+            flags.insert(PageTableFlags::WRITABLE);
+        }
+        flags
+    };
+
+    if !normalize(pte_flags).contains(normalize(flags)) {
+        return Err(Error::PermissionDenied);
+    }
+
+    Ok(pte.clone())
 }
 
 /// Проверяет, что `flags` задаёт валидный набор флагов отображения страниц пользователя.
@@ -515,8 +642,20 @@ fn check_frame(
 ///   - [`Error::PermissionDenied`], если `flags != 0` и
 ///     в них не включён [`PageTableFlags::USER`].
 fn check_page_flags(flags: usize) -> Result<Option<PageTableFlags>> {
-    // TODO: your code here.
-    unimplemented!();
+    if flags == 0 {
+        return Ok(None)
+    }
+
+    let flags_from_bits = PageTableFlags::from_bits(flags);
+    if flags_from_bits.is_none() {
+        return Err(Error::InvalidArgument)
+    }
+
+    if !flags_from_bits.unwrap().is_user() {
+        return Err(Error::PermissionDenied)
+    }
+
+    return Ok(flags_from_bits)
 }
 
 /// Работа с блокировкой одного процесса или парой блокировок двух разных процессов.
@@ -625,8 +764,44 @@ mod lock_set {
             dst_pid: usize,
             process_set: ProcessSet,
         ) -> Result<LockSet<'_>> {
-            // TODO: your code here.
-            unimplemented!();
+            let pid = Pid::from_usize(dst_pid)?;
+            if pid == Pid::Current || src.pid() == pid {
+                return Ok(LockSet::Same { src_dst: src })
+            }
+
+            if src.pid().slot() == pid.slot() {
+                return Err(NoProcess)
+            }
+
+            if process_set == ProcessSet::Dst {
+                let src_pid = src.pid();
+                drop(src);
+
+                let dst = Table::get(pid)?;
+                if dst.parent() != Some(src_pid) {
+                    return Err(PermissionDenied)
+                }
+
+                return Ok(LockSet::Dst { dst })
+            }
+
+            let (src, dst) = if src.pid().slot() < pid.slot() {
+                let dst = Table::get(pid)?;
+                (src, dst)
+            } else {
+                let src_pid = src.pid();
+                drop(src);
+
+                let dst = Table::get(pid)?;
+                let src = Table::get(src_pid)?;
+                (src, dst)
+            };
+
+            if dst.parent() != Some(src.pid()) {
+                return Err(PermissionDenied)
+            }
+
+            Ok(LockSet::Different { dst, src })
         }
 
         /// Возвращает процесс, над которым совершается действие системного вызова.
