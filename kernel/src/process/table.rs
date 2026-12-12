@@ -120,28 +120,36 @@ impl Table {
     ///   - Инкрементирует эпоху в освободившемся слоте.
     ///   - Вставляет слот в голову списка свободных слотов [`Table::free`].
     pub fn free(mut pid: Pid) -> Result<()> {
-        let mut table = TABLE.lock();
-
         if pid == Pid::Current {
             pid = Cpu::current_process()?;
         }
         
-        match table.table.get(pid.slot()).ok_or(NoProcess)? {
-            Slot::Free { .. } => return Err(NoProcess),
-            Slot::Used { process } => {
-                if process.lock().pid() != pid {
-                    return Err(NoProcess)
-                }
-            },
-        };
-        
-        pid.next_epoch();
+        loop {
+            let mut table: SpinlockGuard<'_, Table> = TABLE.lock();
 
-        table.table[pid.slot()] = Slot::Free { pid: pid, next: table.free };
-        table.free = Some(pid);
-        table.process_count -= 1;
+            match table.table.get(pid.slot()).ok_or(NoProcess)? {
+                Slot::Free { .. } => return Err(NoProcess),
+                Slot::Used { process } => {
+                    let Some(lock) = process.try_lock() else {
+                        drop(table);
+                        core::hint::spin_loop();
+                        continue;
+                    };
 
-        Ok(())
+                    if lock.pid() != pid {
+                        return Err(NoProcess)
+                    }
+                },
+            }
+
+            pid.next_epoch();
+
+            table.table[pid.slot()] = Slot::Free { pid: pid, next: table.free };
+            table.free = Some(pid);
+            table.process_count -= 1;
+
+            return Ok(())
+        }
     }
 
     /// Возвращает захваченную спин-блокировку [`SpinlockGuard`] со структурой [`Process`]
@@ -149,24 +157,30 @@ impl Table {
     /// Если процесса по указанному `pid` нет или тот же слот занят уже другим процессом,
     /// возвращает ошибку [`Error::NoProcess`].
     pub fn get(pid: Pid) -> Result<SpinlockGuard<'static, Process>> {
-        let table = TABLE.lock();
-
         let new_pid = if pid == Pid::Current {
             Cpu::current_process()?
         } else {
             pid
         };
 
-        match table.table.get(new_pid.slot()).ok_or(NoProcess)? {
-            Slot::Free { .. } => return Err(NoProcess),
-            Slot::Used { process } => {
-                let lock = unsafe { forge_static_lifetime(process).lock() };
-                if lock.pid() != new_pid {
-                    return Err(NoProcess)
-                }
+        loop {
+            let table = TABLE.lock();
 
-                Ok(lock)
-            },
+            match table.table.get(new_pid.slot()).ok_or(NoProcess)? {
+                Slot::Free { .. } => return Err(NoProcess),
+                Slot::Used { process } => {
+                    if let Some(lock) = unsafe { forge_static_lifetime(process).try_lock() } {
+                        if lock.pid() != new_pid {
+                            return Err(NoProcess)
+                        }
+
+                        return Ok(lock)
+                    }
+                },
+            }
+
+            drop(table);
+            core::hint::spin_loop();
         }
     }
 }
