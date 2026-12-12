@@ -327,6 +327,13 @@ impl AddressSpace {
         flags: PageTableFlags,
     ) -> Result<()> {
         let frame = FrameGuard::allocate()?;
+        if flags.is_user() {
+            let virt = self.mapping()?.phys2virt().map(frame.address())?;
+
+            unsafe {
+                virt.into_mut_ptr_u8().write_bytes(0, Page::SIZE);
+            }
+        }
         unsafe { self.map_page_to_frame(page, frame, flags) }
     }
 
