@@ -13,9 +13,7 @@ use heapless::{
 };
 
 use ku::{
-    error::Result,
-    log::info,
-    memory::{
+    error::Result, log::info, memory::{
         Block,
         FULL_ACCESS,
         Page,
@@ -26,17 +24,14 @@ use ku::{
             PAGE_TABLE_LEAF_LEVEL,
             PAGE_TABLE_ROOT_LEVEL,
         },
-    },
-    process::{
+    }, process::{
         Pid,
         State,
-    },
+    }, process_info,
 };
 
 use lib::{
-    entry,
-    memory,
-    syscall,
+    entry, memory::{self, copy_page, page_table, temp_page}, syscall::{self, copy_mapping, exofork, set_state, unmap},
 };
 
 entry!(main);
@@ -84,8 +79,15 @@ fn fork_tree(
 }
 
 fn eager_fork() -> Result<bool> {
-    // TODO: your code here.
-    unimplemented!();
+    let pid = exofork()?;
+
+    if pid == Pid::Current {
+        return Ok(true)
+    }
+
+    copy_address_space(pid)?;
+    set_state(pid, State::Runnable)?;
+    return Ok(false);
 }
 
 // ANCHOR: copy_address_space
@@ -99,8 +101,49 @@ fn copy_page_table(
     level: u32,
     start: Virt,
 ) -> Result<()> {
-    // TODO: your code here.
-    unimplemented!();
+    let page_table = unsafe { page_table(start, level) };
+
+    let process_info = process_info();
+    let recursive_mapping = process_info.recursive_mapping();
+    for (index, pte) in page_table.iter().enumerate() {
+        if level == PAGE_TABLE_ROOT_LEVEL && index == recursive_mapping {
+            continue;
+        }
+
+        if !pte.is_present() || !pte.is_user() {
+            continue;
+        }
+
+        let shift = PAGE_OFFSET_BITS + level * PAGE_TABLE_INDEX_BITS;
+        let virt = Virt::canonize(start.into_usize() | (index << shift));
+
+        if level != PAGE_TABLE_LEAF_LEVEL {
+            copy_page_table(child, level - 1, virt)?;
+            continue;
+        }
+
+        if process_info.contains_address(virt) {
+            continue;
+        }
+
+        let src_page = Page::containing(virt);
+        let temp_page = temp_page()?;
+        unsafe { copy_page(src_page, temp_page); }
+        
+        let src_block = Block::<Page>::from_element(src_page)?;
+        let temp_block = Block::<Page>::from_element(temp_page)?;
+        let result = copy_mapping(
+            child,
+            temp_block,
+            src_block,
+            Some(pte.flags() & FULL_ACCESS)
+        );
+
+        unmap(Pid::Current, temp_block)?;
+        result?;
+    }
+
+    Ok(())
 }
 
 const DEPTH: usize = 3;
