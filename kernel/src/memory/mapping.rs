@@ -259,6 +259,10 @@ impl Mapping {
         let mut completely_removed = true;
 
         for index in 0..PAGE_TABLE_ENTRY_COUNT {
+            if level == PAGE_TABLE_ROOT_LEVEL && index == self.recursive_mapping {
+                continue;
+            }
+
             let page_table = unsafe { self.page_table_mut(node) };
             let current_pte = page_table[index];
 
@@ -468,8 +472,17 @@ impl Translate for Mapping {
     }
 
     fn make_recursive_mapping(&mut self) -> Result<usize> {
-        // TODO: your code here.
-        Ok(self.recursive_mapping) // TODO: remove before flight.
+        let root_frame = self.page_table_root();
+        let page_table_root = unsafe { self.page_table_mut(root_frame) };
+        for pte_index in (0..(PAGE_TABLE_ENTRY_COUNT - 1)).rev() {
+            if !page_table_root[pte_index].is_present() {
+                page_table_root[pte_index].set_frame(root_frame, USER_R);
+                self.recursive_mapping = pte_index;
+                return Ok(pte_index)
+            }
+        }
+
+        Err(NoPage)
     }
 
     fn remove_recursive_mappings(&mut self) {
