@@ -216,6 +216,24 @@ extern "C" fn syscall(
             );
             result = copy_mapping(process, arg0, arg1, arg2, arg3, arg4);
         },
+        Syscall::Exofork => {
+            let pid = Cpu::current_process().unwrap_or_else(
+                |err| sysret(context, Err(err))
+            );
+            let process = Table::get(pid).unwrap_or_else(
+                |err| sysret(context, Err(err))
+            );
+            result = exofork(process, context);
+        },
+        Syscall::SetState => {
+            let pid = Cpu::current_process().unwrap_or_else(
+                |err| sysret(context, Err(err))
+            );
+            let process = Table::get(pid).unwrap_or_else(
+                |err| sysret(context, Err(err))
+            );
+            result = set_state(process, arg0, arg1);
+        }
         _ => {
             result = Err(Unimplemented);
         },
@@ -353,13 +371,16 @@ fn sched_yield(
 /// Поэтому он, в частности, не ставится в очередь планировщика.
 /// Текущий контекст исходного процесса --- `context` --- записывает в копию, чтобы в копии
 /// вернуться туда же, куда происходит возврат из системного вызова для вызывающего процесса.
-#[allow(unused_mut)] // TODO: remove before flight.
 fn exofork(
     mut process: SpinlockGuard<Process>,
     context: MiniContext,
 ) -> Result<usize> {
-    // TODO: your code here.
-    unimplemented!();
+    let mut new_process = process.duplicate(0, Pid::Current.into_usize())?;
+    new_process.set_context(context);
+
+    let pid = Table::allocate(new_process)?;
+
+    Ok(pid.into_usize())
 }
 
 /// Выполняет системный вызов
@@ -543,8 +564,26 @@ fn set_state(
     dst_pid: usize,
     state: usize,
 ) -> Result<usize> {
-    // TODO: your code here.
-    unimplemented!();
+    let mut lock = lock_dst(process, dst_pid)?;
+    let dst = lock.dst_mut();
+
+    let current_state = dst.state();
+    if current_state == State::Running || current_state == State::Runnable {
+        return Err(PermissionDenied)
+    }
+
+    let target_state = State::try_from(state).map_err(|_| InvalidArgument)?;
+    if target_state == State::Running {
+        return Err(InvalidArgument)
+    }
+
+    dst.set_state(target_state);
+
+    if target_state == State::Runnable {
+        Scheduler::enqueue(dst.pid());
+    }
+
+    Ok(0)
 }
 
 /// Выполняет системный вызов
