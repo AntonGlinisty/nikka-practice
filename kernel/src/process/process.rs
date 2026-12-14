@@ -26,36 +26,21 @@ use ku::{
 };
 
 use crate::{
-    SYSTEM_INFO,
-    allocator::MemoryAllocator,
-    error::{
+    SYSTEM_INFO, allocator::MemoryAllocator, error::{
         Error::{
             InvalidArgument,
             NoPage,
         },
         Result,
-    },
-    log::{
+    }, log::{
         self,
         debug,
         info,
         trace,
         warn,
-    },
-    memory::{
-        AddressSpace,
-        BASE_ADDRESS_SPACE,
-        Block,
-        FrameGuard,
-        Stack,
-        Translate,
-        USER_R,
-        USER_RW,
-        Virt,
-        mmu::PageTableFlags,
-    },
-    smp::Cpu,
-    trap::{
+    }, memory::{
+        AddressSpace, BASE_ADDRESS_SPACE, Block, FrameGuard, Stack, Translate, USER_R, USER_RW, Virt, mmu::PageTableFlags, test_scaffolding::check_permission_mut,
+    }, smp::Cpu, trap::{
         TRAP_STATS,
         Trap,
         TrapContext,
@@ -357,7 +342,6 @@ impl Process {
     ///
     /// Возвращает `true`, если пользовательский обработчик установлен и
     /// информация об исключении или прерывании успешно записана в его стек.
-    #[allow(unused_mut)] // TODO: remove before flight.
     pub(crate) fn trap(
         &mut self,
         context: &mut TrapContext,
@@ -366,10 +350,36 @@ impl Process {
     ) -> bool {
         self.flush_log();
 
-        let number = usize::from(trap);
+        if !self.trap_handler_context.is_valid() {
+            return false
+        }
 
-        // TODO: your code here.
-        false // TODO: remove before flight.
+        let rip = self.trap_handler_context.mini_context.rip();
+
+        let current_rsp = context.get().mini_context().rsp();
+        let rsp = if self.trap_handler_context.contains(context.get().mini_context().rsp()) {
+            current_rsp
+        } else {
+            self.trap_handler_context.mini_context.rsp()
+        };
+
+        let mut mini_context = MiniContext::new(rip, rsp);
+        let Ok(block) = mini_context.push::<TrapInfo>() else {
+            return false;
+        };
+
+        let Ok(slice) = self.address_space().check_permission_mut::<TrapInfo>(block, USER_RW) else {
+            return false;
+        };
+
+        let number = usize::from(trap);
+        slice[0] = TrapInfo::new(number, info, context.get().mini_context());
+
+        let mut mode_context = context.get();
+        mode_context.set_mini_context(mini_context);
+        context.set(mode_context);
+
+        true
     }
 
     /// Сбрасывает буферизованные записи из пользовательского пространства в журнал.

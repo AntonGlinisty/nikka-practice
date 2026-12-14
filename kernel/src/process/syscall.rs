@@ -233,10 +233,16 @@ extern "C" fn syscall(
                 |err| sysret(context, Err(err))
             );
             result = set_state(process, arg0, arg1);
-        }
-        _ => {
-            result = Err(Unimplemented);
         },
+        Syscall::SetTrapHandler => {
+            let pid = Cpu::current_process().unwrap_or_else(
+                |err| sysret(context, Err(err))
+            );
+            let process = Table::get(pid).unwrap_or_else(
+                |err| sysret(context, Err(err))
+            );
+            result = set_trap_handler(process, arg0, arg1, arg2, arg3);
+        }
     }
 
     sysret(context, result)
@@ -600,8 +606,18 @@ fn set_trap_handler(
     stack_address: usize,
     stack_size: usize,
 ) -> Result<usize> {
-    // TODO: your code here.
-    unimplemented!();
+    let stack = check_block(stack_address, stack_size)?;
+
+    let context = TrapHandlerContext::new(
+        Virt::new(rip)?,
+        stack.into(),
+    )?;
+
+    let mut lock = lock_dst(process, dst_pid)?;
+    let dst = lock.dst_mut();
+    dst.set_trap_handler_context(context);
+
+    Ok(0)
 }
 
 /// Проверяет, что `address` и `size` задают корректно выровненный диапазон страниц,

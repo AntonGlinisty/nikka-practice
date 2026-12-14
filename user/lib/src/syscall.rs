@@ -283,19 +283,52 @@ pub fn syscall(
 extern "C" fn trap_handler_trampoline() -> ! {
     naked_asm!(
         "
-            // TODO: your code here.
+            push rax
+            push rbx
+            push rcx
+            push rdx
+            push rsi
+            push rdi
+            push r8
+            push r9
+            push r10
+            push r11
+            push r12
+            push r13
+            push r14
+            push r15
+            push rbp
+            PUSHFQ
+
+            lea rdi, [rsp + 128]
 
             call {trap_handler_invoker}
 
-            // TODO: your code here.
+            POPFQ
+            pop rbp
+            pop r15
+            pop r14
+            pop r13
+            pop r12
+            pop r11
+            pop r10
+            pop r9
+            pop r8
+            pop rdi
+            pop rsi
+            pop rdx
+            pop rcx
+            pop rbx
+            pop rax
+
+            mov rsp, [rsp + {0}]
 
             // Return to the point which caused this trap.
             // This relies on that trap_handler_invoker() has called TrapInfo::prepare_for_ret()
             // to put the trap site RIP on the trap site stack.
             ret
         ",
-
-        // TODO: your code here.
+        const RSP_OFFSET_IN_TRAP_INFO,
         trap_handler_invoker = sym trap_handler_invoker,
     );
 }
