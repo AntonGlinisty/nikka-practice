@@ -7,13 +7,10 @@ use derive_getters::Getters;
 use lazy_static::lazy_static;
 
 use ku::{
-    collections::Lru,
-    error::{
+    Error::{InvalidArgument, NoPage}, collections::Lru, error::{
         Error::NoDisk,
         Result,
-    },
-    log::trace,
-    memory::{
+    }, log::trace, memory::{
         Block,
         Page,
         PageFaultInfo,
@@ -22,9 +19,7 @@ use ku::{
             KERNEL_RW,
             PageTableFlags,
         },
-    },
-    sync::FastSpinlock,
-    trap::Info,
+    }, sync::FastSpinlock, trap::Info::{self, PageFault},
 };
 
 use crate::memory::{
@@ -72,8 +67,28 @@ impl BlockCache {
         block_count: usize,
         capacity: usize,
     ) -> Result<()> {
-        // TODO: your code here.
-        unimplemented!();
+        if capacity == 0 {
+            return Err(InvalidArgument)
+        }
+
+        let pages = BASE_ADDRESS_SPACE.lock().allocate(
+            Layout::from_size_align(Page::SIZE.checked_mul(block_count).ok_or(InvalidArgument)?, Page::SIZE)?,
+            KERNEL_RW
+        )?;
+        let cache = Cache(pages);
+
+        let eviction_policy = Lru::<usize, ()>::new(capacity);
+        let stats = Stats::default();
+
+        let block_cache = BlockCache {
+            cache,
+            disk,
+            eviction_policy,
+            stats
+        };
+
+        *BLOCK_CACHE.lock() = Some(block_cache);
+        Ok(())
     }
 
     /// Диапазон памяти для кэширования блоков.
@@ -106,8 +121,33 @@ impl BlockCache {
     ///
     /// Вызывающая функция должна перезаписать блок в памяти целиком.
     pub(super) unsafe fn emplace_block(block_number: usize) -> Result<Block<Virt>> {
-        // TODO: your code here.
-        unimplemented!();
+        if let Some(block_cache) = BLOCK_CACHE.lock().as_mut() {
+            let block = block_cache.cache.block(block_number);
+
+            {
+                let mut address_space = BASE_ADDRESS_SPACE.lock();
+                let path = address_space.path(block.start_address());
+
+                let need_mapping = match path.flags() {
+                    Ok(flags) => !flags.contains(PageTableFlags::PRESENT),
+                    Err(NoPage) => true,
+                    Err(err) => return Err(err),
+                };
+
+                if need_mapping {
+                    unsafe {
+                        address_space.map_block(block.enclosing(), KERNEL_RW)?;
+                    }
+                    block_cache.stats.emplacements += 1;
+                }
+            }
+
+            block_cache.register_usage(block_number)?;
+
+            Ok(block)
+        } else {
+            Err(NoDisk)
+        }
     }
 
     /// Заполняет блок `block_number` в памяти блочного кэша значениями `value`,
@@ -119,8 +159,13 @@ impl BlockCache {
         block_number: usize,
         value: T,
     ) -> Result<Block<Virt>> {
-        // TODO: your code here.
-        unimplemented!();
+        let block = unsafe { Self::emplace_block(block_number)? };
+
+        let slice = unsafe { block.try_into_mut_slice::<T>() }?;
+
+        slice.fill(value);
+
+        Ok(block)
     }
 
     /// Записывает блок `block_number` на диск.
@@ -159,8 +204,54 @@ impl BlockCache {
     /// Учитывает доступ к блоку в [`BlockCache::eviction_policy`].
     /// Если адрес, вызвавший Page Fault, не относится к блочному кэшу, возвращает `false`.
     pub(crate) fn trap_handler(info: &Info) -> Result<bool> {
-        // TODO: your code here.
-        Ok(false) // TODO: remove before flight.
+        match info {
+            PageFault { address, code } => {
+                if code.contains(PageFaultInfo::PRESENT) {
+                    return Ok(false)
+                }
+
+                let mut guard = BLOCK_CACHE.lock();
+                let block_cache: &mut BlockCache = match guard.as_mut() {
+                    Some(block_cache) => block_cache,
+                    None => return Ok(false),
+                };
+
+                let page = Page::containing(*address);
+                if !block_cache.cache.0.contains(page) {
+                    return Ok(false)
+                }
+
+                unsafe {
+                    BASE_ADDRESS_SPACE.lock().map_block(
+                        Block::from_element(page)?,
+                        KERNEL_RW
+                    )
+                }?;
+
+                let block_number = page.index() - block_cache.cache.0.start();
+                unsafe {
+                    if let Err(err) = block_cache.disk.pio_read(
+                        (SECTORS_PER_BLOCK * block_number)..(SECTORS_PER_BLOCK * (block_number + 1)),
+                        block_cache.cache.block(block_number).try_into_mut_slice()?
+                    ) {
+                        BASE_ADDRESS_SPACE.lock().unmap_block(Block::from_element(page)?)?;
+                        return Err(err)
+                    }
+                }
+
+                {
+                    let mut address_space = BASE_ADDRESS_SPACE.lock();
+                    let mut path = address_space.path(page.address());
+                    path.set_flags(path.flags()? & !PageTableFlags::DIRTY)?;
+                }
+
+                block_cache.stats.reads += 1;
+                block_cache.register_usage(block_number)?;
+
+                Ok(true)
+            },
+            _ => Err(InvalidArgument)
+        }
     }
 
     /// Статистика работы блочного кэша.
@@ -195,8 +286,40 @@ impl BlockCache {
         &mut self,
         block_number: usize,
     ) -> Result<()> {
-        // TODO: your code here.
-        unimplemented!();
+        let block = self.cache.block(block_number);
+        
+        {
+            let mut address_space = BASE_ADDRESS_SPACE.lock();
+            let mut path = address_space.path(block.start_address());
+
+            match path.flags() {
+                Ok(flags) => {
+                    if !flags.contains(PageTableFlags::PRESENT) {
+                        return Ok(())
+                    }
+
+                    if !flags.contains(PageTableFlags::DIRTY) {
+                        self.stats.discards += 1;
+                        return Ok(())
+                    }
+
+                    unsafe {
+                        self.disk.pio_write(
+                            (SECTORS_PER_BLOCK * block_number)..(SECTORS_PER_BLOCK * (block_number + 1)),
+                            block.try_into_slice()?
+                        )?
+                    };
+
+                    path.set_flags(flags & !PageTableFlags::DIRTY)?;
+
+                    self.stats.writes += 1;
+                },
+                Err(NoPage) => return Ok(()),
+                Err(err) => return Err(err),
+            }
+        }
+
+        Ok(())
     }
 
     /// Учитывает в [`BlockCache::eviction_policy`] доступ к блоку `block_number`.
@@ -231,8 +354,10 @@ impl Cache {
         &self,
         block_number: usize,
     ) -> Block<Virt> {
-        // TODO: your code here.
-        unimplemented!();
+        self.0
+            .slice(block_number..(block_number + 1))
+            .expect("Block number out of bounds")
+            .into()
     }
 }
 
