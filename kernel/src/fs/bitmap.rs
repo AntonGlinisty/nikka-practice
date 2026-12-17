@@ -65,10 +65,20 @@ impl Bitmap {
     ) -> Result<()> {
         let bitmap = Self::bitmap(block, elements.clone());
 
-        // TODO: your code here.
+        bitmap.fill(u64::MAX);
 
-        let bitmap = Self::new_unchecked(bitmap, elements.clone(), Some(elements.count()));
+        let mut bitmap = Self::new_unchecked(bitmap, elements.clone(), Some(0));
+
+        let blocks_count = Self::size_in_blocks(elements.end);
+        for index in elements {
+            bitmap.set_free(index);
+        }
+
         bitmap.validate()?;
+
+        for index in 0..blocks_count {
+            BlockCache::flush_block(block + index)?;
+        }
 
         Ok(())
     }
