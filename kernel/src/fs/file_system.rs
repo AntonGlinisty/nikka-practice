@@ -176,8 +176,22 @@ impl FileSystem {
         &mut self,
         path: &str,
     ) -> Result<File> {
-        // TODO: your code here.
-        unimplemented!();
+        let mut inode = self.superblock.root();
+        let mut parent = 0;
+        let mut file_name = "";
+        for name in path.split('/').filter(|s| !s.is_empty()) {
+            parent = inode;
+
+            let entry = self.inodes[inode].find(name)?;
+            inode = entry.inode();
+            file_name = name
+        }
+
+        if path.ends_with('/') && self.inodes[inode].kind() == Kind::File {
+            return Err(NotDirectory)
+        }
+
+        Ok(File::new(inode, file_name, parent))
     }
 
     /// Тип --- файл или директория.
