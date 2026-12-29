@@ -128,8 +128,48 @@ impl Inode {
         size: usize,
         block_bitmap: &mut Bitmap,
     ) -> Result<()> {
-        // TODO: your code here.
-        unimplemented!();
+        if size == 0 {
+            for height in 0..MAX_HEIGHT {
+                remove_tree(&mut self.root_blocks[height], height, block_bitmap)?;
+            }
+        } else if size < self.size {
+            let new_count = size.div_ceil(BLOCK_SIZE);
+            let old_count = self.size.div_ceil(BLOCK_SIZE);
+
+            let block_cache = BlockCache::cache()?;
+            for block_number in new_count..old_count {
+                let entry = self.block_entry(block_number, None, block_cache)?;
+                remove_tree(entry, 0, block_bitmap)?;
+            }
+        } else if size > self.size {
+            if size > Self::max_size() {
+                return Err(InvalidArgument)
+            }
+
+            let new_count = size.div_ceil(BLOCK_SIZE);
+            let old_count = self.size.div_ceil(BLOCK_SIZE);
+
+            let block_cache = BlockCache::cache()?;
+            let offset = self.size % BLOCK_SIZE;
+
+            if offset != 0 {
+                let block = self.block(old_count - 1, block_cache)?;
+                let bytes = unsafe { block.try_into_mut_slice::<u8>()? };
+                bytes[offset..].fill(0);
+            }
+
+            for block_number in old_count..new_count {
+                let entry = self.block_entry(block_number, Some(block_bitmap), block_cache)?;
+                *entry = block_bitmap.allocate()?;
+
+                let block = unsafe { BlockCache::emplace_block(*entry)? };
+                unsafe { block.try_into_mut_slice::<u8>()? }.fill(0);
+            }
+        }
+
+        self.size = size;
+        self.modify_time = time::now_ms();
+        Ok(())
     }
 
     /// Возвращает максимальный размер в байтах, которые может иметь файл.
@@ -169,8 +209,15 @@ impl Inode {
         name: &str,
         block_bitmap: &mut Bitmap,
     ) -> Result<&mut DirectoryEntry> {
-        // TODO: your code here.
-        unimplemented!();
+        self.modify_time = time::now_ms();
+        let item = self.find_entry(name, Some(block_bitmap))?;
+        if !item.is_free() {
+            return Err(FileExists)
+        }
+
+        item.set_name(name)?;
+
+        Ok(item)
     }
 
     /// Возвращает итератор по занятым записям директории.
@@ -193,8 +240,54 @@ impl Inode {
         offset: usize,
         buffer: &mut [u8],
     ) -> Result<usize> {
-        // TODO: your code here.
-        unimplemented!();
+        if self.kind != Kind::File {
+            return Err(NotFile)
+        }
+
+        if offset > self.size {
+            return Err(InvalidArgument)
+        } else if offset == self.size || buffer.is_empty() {
+            return Ok(0)
+        }
+
+        let start_address = offset;
+        let block_offset =  start_address % BLOCK_SIZE;
+        let start_block = start_address.div_ceil(BLOCK_SIZE);
+
+        let end_address = cmp::min(self.size, buffer.len() + offset);
+        let end_block = end_address / BLOCK_SIZE;
+
+        let cache = BlockCache::cache()?;
+
+        let mut read = 0;
+
+        if block_offset != 0 {
+            let block = self.block(start_block - 1, cache)?;
+            let bytes = unsafe { block.try_into_slice::<u8>()? };
+
+            let size = cmp::min(BLOCK_SIZE - block_offset, end_address - start_address);
+            buffer[0..size].copy_from_slice(&bytes[block_offset..(block_offset + size)]);
+            read += size;
+        }
+
+        for block_number in start_block..end_block {
+            let block = self.block(block_number, cache)?;
+            let bytes = unsafe { block.try_into_slice::<u8>()? };
+
+            buffer[read..(read + BLOCK_SIZE)].copy_from_slice(&bytes[0..BLOCK_SIZE]);
+            read += BLOCK_SIZE;
+        }
+
+        if end_address - start_address > read {
+            let block = self.block(end_block, cache)?;
+            let bytes = unsafe { block.try_into_slice::<u8>()? };
+
+            let size = end_address % BLOCK_SIZE;
+            buffer[read..(read + size)].copy_from_slice(&bytes[0..size]);
+            read += size;
+        }
+
+        Ok(read)
     }
 
     /// Записывает в файл по смещению `offset` байты из буфера `buffer`.
@@ -211,8 +304,53 @@ impl Inode {
         buffer: &[u8],
         block_bitmap: &mut Bitmap,
     ) -> Result<usize> {
-        // TODO: your code here.
-        unimplemented!();
+        if self.kind != Kind::File {
+            return Err(NotFile)
+        }
+
+        if offset.checked_add(buffer.len()).ok_or(InvalidArgument)? > self.size {
+            self.set_size(offset + buffer.len(), block_bitmap)?;
+        }
+
+        let start_address = offset;
+        let start_block = start_address.div_ceil(BLOCK_SIZE);
+
+        let end_address = offset + buffer.len();
+        let end_block = end_address / BLOCK_SIZE;
+
+        let cache = BlockCache::cache()?;
+        let mut write = 0;
+
+        if start_address % BLOCK_SIZE != 0 {
+            let block = self.block(start_block - 1, cache)?;
+            let bytes = unsafe { block.try_into_mut_slice::<u8>()? };
+            
+            let size = cmp::min(end_address - start_address, BLOCK_SIZE - start_address % BLOCK_SIZE);
+            bytes[(start_address % BLOCK_SIZE)..(start_address % BLOCK_SIZE + size)].copy_from_slice(&buffer[0..size]);
+            write += size;
+        }
+
+        for block_number in start_block..end_block {
+            let entry = self.block_entry(block_number, None, cache)?;
+            let block = unsafe { BlockCache::emplace_block(*entry)? };
+            let bytes = unsafe { block.try_into_mut_slice::<u8>()? };
+
+            bytes[0..BLOCK_SIZE].copy_from_slice(&buffer[write..(write + BLOCK_SIZE)]);
+            write += BLOCK_SIZE;
+        }
+
+        if end_address - start_address > write {
+            let block = self.block(end_block, cache)?;
+            let bytes = unsafe { block.try_into_mut_slice::<u8>()? };
+
+
+            let size = end_address % BLOCK_SIZE;
+            bytes[0..size].copy_from_slice(&buffer[write..(write + size)]);
+            write += size;
+        }
+
+        self.modify_time = time::now_ms();
+        Ok(write)
     }
 
     /// Находит занятую запись с именем `name` в директории.
@@ -226,8 +364,26 @@ impl Inode {
         name: &str,
         block_bitmap: Option<&mut Bitmap>,
     ) -> Result<&mut DirectoryEntry> {
-        // TODO: your code here.
-        unimplemented!();
+        let mut iter = self.iter()?;
+        let mut free_item = None;
+        for item in iter.by_ref() { 
+            if item.is_free() {
+                free_item = Some(item);
+            } else if item.name()? == name {
+                return Ok(item)
+            }
+        }
+
+        if let Some(free) = free_item {
+            return Ok(free)
+        }
+
+        let bitmap = block_bitmap.ok_or(FileNotFound)?;
+
+        iter.extend(bitmap)?;
+        let item = iter.next().ok_or(FileNotFound)?;
+
+        return Ok(item)
     }
 
     /// Возвращает итератор по всем записям директории, --- и занятым, и свободным.
@@ -266,8 +422,8 @@ impl Inode {
         block_bitmap: Option<&mut Bitmap>,
         cache: Cache,
     ) -> Result<&mut usize> {
-        // TODO: your code here.
-        unimplemented!();
+        let coordinates = find_leaf(inode_block_number)?;
+        return traverse(&mut self.root_blocks, coordinates, block_bitmap, cache);
     }
 
     /// Возвращает блок в памяти блочного кэша,
@@ -351,8 +507,37 @@ impl<'a> Iterator for Iter<'a> {
     type Item = &'a mut DirectoryEntry;
 
     fn next(&mut self) -> Option<Self::Item> {
-        // TODO: your code here.
-        unimplemented!();
+        if self.block_number == self.inode.size() / BLOCK_SIZE {
+            return None
+        }
+
+        if self.entry == 0 {
+            self.block = self.inode.block(self.block_number, self.cache)
+                .expect(Self::BAD_MEMORY_BLOCK);
+        }
+
+
+        let size = size_of::<DirectoryEntry>();
+        let offset = self.entry * size;
+
+        let entry_block = self.block
+            .slice(offset..offset + size)
+            .expect(Self::BAD_MEMORY_BLOCK);
+
+        let result = unsafe {
+            entry_block
+                .try_into_mut::<DirectoryEntry>()
+                .expect(Self::BAD_MEMORY_BLOCK)
+        };
+
+        if self.entry < BLOCK_SIZE / size - 1 {
+            self.entry += 1;
+        } else {
+            self.entry = 0;
+            self.block_number += 1;
+        }
+
+        Some(result)
     }
 }
 
@@ -376,8 +561,20 @@ type Forest = [usize; MAX_HEIGHT];
 /// с номером нужного дерева [`LeafCoordinates::tree`] в лесу [`Forest`], и номером листа
 /// в этом дереве [`LeafCoordinates::leaf`], который соответствует листу `leaf_number` леса.
 fn find_leaf(leaf_in_forest: usize) -> Result<LeafCoordinates> {
-    // TODO: your code here.
-    unimplemented!();
+    let mut leaf_index = leaf_in_forest;
+    for tree in 0..MAX_HEIGHT {
+        let leaf_count = leaf_count_in_tree(tree);
+        if leaf_index < leaf_count {
+            return Ok(LeafCoordinates {
+                leaf: leaf_index,
+                tree,
+            });
+        }
+
+        leaf_index -= leaf_count;
+    }
+
+    Err(InvalidArgument)
 }
 
 /// Полное количество листьев в лесу [`Forest`] ---
@@ -403,23 +600,47 @@ fn remove_tree(
     height: usize,
     block_bitmap: &mut Bitmap,
 ) -> Result<()> {
-    // TODO: your code here.
-    unimplemented!();
+    if *node == NO_BLOCK {
+        return Ok(())
+    }
+
+    if height == 0 {
+        block_bitmap.set_free(*node);
+        *node = NO_BLOCK;
+        return Ok(())
+    }
+    
+    let next = next_level(node, &mut None, BlockCache::cache()?)?;
+    for item in next {
+        remove_tree(item, height - 1, block_bitmap)?;
+    }
+
+    block_bitmap.set_free(*node);
+    *node = NO_BLOCK;
+    Ok(())
 }
 
 /// Обходит лес `forest` в поисках листа с координатами `leaf_coordinates`.
 /// Возвращает ссылку на запись с номером соответствующего блока данных,
 /// хранящуюся в [`Inode`] или в его косвенном блоке.
 /// При необходимости, выделяет косвенные блоки --- узлы дерева --- из `block_bitmap`.
-#[allow(unused_mut)] // TODO: remove before flight.
 fn traverse<'a>(
     forest: &'a mut Forest,
     leaf_coordinates: LeafCoordinates,
     mut block_bitmap: Option<&mut Bitmap>,
     cache: Cache,
 ) -> Result<&'a mut usize> {
-    // TODO: your code here.
-    unimplemented!();
+    let mut node = &mut forest[leaf_coordinates.tree];
+
+    for height in (0..leaf_coordinates.tree).rev() {
+        let children = next_level(node, &mut block_bitmap, cache)?;
+        let index = (leaf_coordinates.leaf / leaf_count_in_tree(height))
+            % INDIRECT_BLOCK_ARITY;
+
+        node = &mut children[index];
+    }
+
+    Ok(node)
 }
 
 /// Возвращает срез потомков узла `node` в лесу отображения блоков [`Inode`].
@@ -430,8 +651,21 @@ fn next_level<'a>(
     block_bitmap: &mut Option<&mut Bitmap>,
     cache: Cache,
 ) -> Result<&'a mut [usize]> {
-    // TODO: your code here.
-    unimplemented!();
+    if *node != NO_BLOCK {
+        let block = cache.block(*node);
+        return unsafe { block.try_into_mut_slice::<usize>() }
+    }
+
+    let bitmap = block_bitmap.as_deref_mut().ok_or(NoDisk)?;
+    let new_block = bitmap.allocate()?;
+
+    *node = new_block;
+
+    let block = cache.block(*node);
+    let slice = unsafe { block.try_into_mut_slice::<usize>()? };
+    slice.fill(NO_BLOCK);
+
+    Ok(slice)
 }
 
 /// Координаты листа в лесу.
