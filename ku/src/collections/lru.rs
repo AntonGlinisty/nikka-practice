@@ -101,8 +101,34 @@ where
         key: K,
         value: V,
     ) -> Option<(K, V)> {
-        // TODO: your code here.
-        None // TODO: remove before flight.
+        if let Some(&old_index) = self.map.get(&key) {
+            self.move_to_tail(old_index);
+            self.nodes[old_index].value = value;
+            return None
+        }
+
+        let is_full = self.nodes.len() == self.nodes.capacity();
+        let evicted = if is_full {
+            self.evict()
+        } else {
+            None
+        };
+
+        let new_node_index = self.nodes.len();
+        self.map.insert(key.clone(), new_node_index);
+
+        let new_node = Node::<K, V> {
+            key,
+            value,
+            prev: self.tail,
+            next: None,
+        };
+
+        self.nodes.push(new_node);
+        self.set_next_in_prev(new_node_index, Some(new_node_index));
+        self.tail = Some(new_node_index);
+
+        evicted
     }
 
     /// Возвращает значение для заданного ключа `key`,
@@ -116,8 +142,37 @@ where
         K: Borrow<Q>,
         Q: Ord,
     {
-        // TODO: your code here.
-        None // TODO: remove before flight.
+        if let Some(&old_index) = self.map.get(key) {
+            self.stats.hits += 1;
+
+            let result = self.nodes[old_index].value.clone();
+            self.move_to_tail(old_index);
+
+            return Some(result)
+        }
+
+        self.stats.misses += 1;
+        return None
+    }
+
+    fn move_to_tail(
+        &mut self,
+        index: usize
+    ) {
+        if self.tail == Some(index) {
+            return
+        }
+
+        self.set_next_in_prev(index, self.nodes[index].next);
+        self.set_prev_in_next(index, self.nodes[index].prev);
+
+        let node = &mut self.nodes[index];
+
+        node.next = None;
+        node.prev = self.tail;
+
+        self.set_next_in_prev(index, Some(index));
+        self.tail = Some(index);
     }
 
     /// Удаляет из кэша запись с заданным ключом `key`, если она есть.
@@ -132,15 +187,31 @@ where
         K: Borrow<Q>,
         Q: Ord,
     {
-        // TODO: your code here.
-        None // TODO: remove before flight.
+        let node_index = self.map.remove(key)?;
+
+        self.set_next_in_prev(node_index, self.nodes[node_index].next);
+        self.set_prev_in_next(node_index, self.nodes[node_index].prev);
+
+        let removed = self.nodes.swap_remove(node_index);
+
+        if self.nodes.len() != node_index {
+            let index = self.map.get_mut::<K>(&self.nodes[node_index].key).unwrap();
+            *index = node_index;
+
+            self.set_next_in_prev(node_index, Some(node_index));
+            self.set_prev_in_next(node_index, Some(node_index));
+        }
+
+        Some((removed.key, removed.value))
     }
 
     /// Удаляет из кэша запись, которая не обновлялась дольше всех остальных.
     /// Возвращает удалённую пару ключ--значение.
     fn evict(&mut self) -> Option<(K, V)> {
-        // TODO: your code here.
-        unimplemented!();
+        let id = self.head?;
+
+        self.stats.evictions += 1;
+        self.remove_node(id)
     }
 
     /// Удаляет из кэша запись по её индексу `id` в [`Lru::nodes`].
@@ -149,8 +220,13 @@ where
         &mut self,
         id: usize,
     ) -> Option<(K, V)> {
-        // TODO: your code here.
-        unimplemented!();
+        if id >= self.nodes.len() {
+            return None
+        }
+
+        let key = self.nodes[id].key.clone();
+        
+        self.remove(&key)
     }
 
     /// Устанавливает в `next` ссылку [`Node::next`] узла,
@@ -161,8 +237,13 @@ where
         id: usize,
         next: Option<usize>,
     ) {
-        // TODO: your code here.
-        unimplemented!();
+        let prev = self.nodes[id].prev;
+
+        if let Some(prev_index) = prev {
+            self.nodes[prev_index].next = next;
+        } else {
+            self.head = next;
+        }
     }
 
     /// Устанавливает в `prev` ссылку [`Node::prev`] узла,
@@ -173,8 +254,13 @@ where
         id: usize,
         prev: Option<usize>,
     ) {
-        // TODO: your code here.
-        unimplemented!();
+        let next = self.nodes[id].next;
+
+        if let Some(next_index) = next {
+            self.nodes[next_index].prev = prev;
+        } else {
+            self.tail = prev;
+        }
     }
 
     /// Проверяет внутренние инварианты LRU--кэша
