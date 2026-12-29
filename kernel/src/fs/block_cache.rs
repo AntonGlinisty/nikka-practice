@@ -328,8 +328,16 @@ impl BlockCache {
         &mut self,
         block_number: usize,
     ) -> Result<()> {
-        // TODO: your code here.
-        Ok(()) // TODO: remove before flight.
+        if let Some((key, _)) = self.eviction_policy.insert(block_number, ()) {
+            self.flush_block_impl(key)?;
+            unsafe {
+                BASE_ADDRESS_SPACE.lock().unmap_block(self.cache.block(key).enclosing())?;
+            }
+
+            self.stats.evictions += 1;            
+        }
+
+        Ok(())
     }
 }
 
